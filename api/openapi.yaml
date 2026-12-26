@@ -1,0 +1,1056 @@
+openapi: 3.1.0
+info:
+  title: SnapScale Stateless Image-Sharing API
+  version: 1.0.0
+  summary: Horizontally scalable, stateless image-sharing API.
+  description: |
+    API contract for SnapScale, a stateless image-sharing service built around three core architectural constraints:
+    - **Zero Local Disk Storage**: Clients upload binaries directly to object storage via short-lived presigned URLs (or streamed pass-through without disk buffering). Finalization publishes async processing/cleanup jobs to a message queue.
+    - **Externalized Session State (Redis)**: API instances hold no in-memory session state. All authentication sessions, sliding TTLs, revocations, and rate-limit counters live in Redis.
+    - **Read/Write DB Separation**: Mutating endpoints (`POST`, `PATCH`, `DELETE`) route exclusively to the **primary** database pool (`x-db-route: primary`); query endpoints (`GET`) route to the **read replica** pool (`x-db-route: replica`).
+
+servers:
+  - url: https://api.snapscale.example.com/v1
+    description: Production stateless API behind load balancer
+  - url: http://localhost:8080/v1
+    description: Local development server
+
+tags:
+  - name: Auth
+    description: Stateless session lifecycle backed exclusively by Redis.
+  - name: Users
+    description: User registration and profile lookup.
+  - name: Uploads
+    description: Zero-disk presigned upload initiation and completion (enqueues processing jobs).
+  - name: Images
+    description: Image metadata retrieval, feed listing, updates, and deletion.
+  - name: Shares
+    description: Shareable link creation, resolution, and revocation.
+  - name: Jobs
+    description: Async message-queue processing job status inspection.
+  - name: Health
+    description: Liveness and dependency readiness probes.
+
+security:
+  - BearerSessionToken: []
+  - RedisSessionCookie: []
+
+paths:
+  /auth/sessions:
+    post:
+      tags: [Auth]
+      summary: Create a new Redis-backed session (login)
+      operationId: createSession
+      security: []
+      x-db-route: replica
+      x-session-store: redis
+      x-disk-io: none
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '201':
+          description: Session created in Redis and token returned.
+          headers:
+            Set-Cookie:
+              description: HttpOnly, Secure, SameSite=Lax cookie containing opaque Redis session ID.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    delete:
+      tags: [Auth]
+      summary: Revoke all active sessions for the authenticated user in Redis
+      operationId: revokeAllSessions
+      x-db-route: none
+      x-session-store: redis
+      x-disk-io: none
+      responses:
+        '204':
+          description: All user session keys evicted from Redis.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /auth/sessions/current:
+    get:
+      tags: [Auth]
+      summary: Introspect current session state from Redis
+      operationId: getCurrentSession
+      x-db-route: none
+      x-session-store: redis
+      x-disk-io: none
+      responses:
+        '200':
+          description: Active session metadata retrieved from Redis.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionMetadata'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    delete:
+      tags: [Auth]
+      summary: Revoke the current session (logout)
+      operationId: revokeCurrentSession
+      x-db-route: none
+      x-session-store: redis
+      x-disk-io: none
+      responses:
+        '204':
+          description: Current session key deleted from Redis.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /auth/sessions/refresh:
+    post:
+      tags: [Auth]
+      summary: Rotate session token and extend TTL in Redis
+      operationId: refreshSession
+      x-db-route: none
+      x-session-store: redis
+      x-disk-io: none
+      responses:
+        '200':
+          description: Session rotated and TTL refreshed in Redis.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /users:
+    post:
+      tags: [Users]
+      summary: Register a new user account
+      operationId: createUser
+      security: []
+      x-db-route: primary
+      x-session-store: none
+      x-disk-io: none
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateUserRequest'
+      responses:
+        '201':
+          description: User account created on primary DB.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /users/me:
+    get:
+      tags: [Users]
+      summary: Get authenticated user's profile
+      operationId: getMyProfile
+      x-db-route: replica
+      x-session-store: redis
+      x-disk-io: none
+      responses:
+        '200':
+          description: User profile retrieved from read replica.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /uploads/presign:
+    post:
+      tags: [Uploads]
+      summary: Initiate a zero-disk image upload via presigned object storage URL
+      description: |
+        Validates file metadata, writes a `PENDING_UPLOAD` record to the **primary DB**,
+        and returns a short-lived presigned URL pointing directly to external object storage.
+        No image bytes are received by or written to the API server's local filesystem.
+      operationId: createPresignedUpload
+      x-db-route: primary
+      x-session-store: redis
+      x-disk-io: none
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PresignUploadRequest'
+      responses:
+        '201':
+          description: Presigned upload target generated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PresignUploadResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /uploads/{uploadId}/complete:
+    post:
+      tags: [Uploads]
+      summary: Finalize direct upload and publish processing job to message queue
+      description: |
+        Verifies object presence via remote metadata check (`HEAD` against object storage, zero local disk I/O),
+        transitions image state to `QUEUED` on the **primary DB**, and publishes an async processing message
+        (`image.process`) to the message queue for EXIF stripping, variant transcoding, and thumbnail generation.
+      operationId: completeUpload
+      x-db-route: primary
+      x-session-store: redis
+      x-queue-publish: image.process
+      x-disk-io: none
+      parameters:
+        - $ref: '#/components/parameters/UploadId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompleteUploadRequest'
+      responses:
+        '202':
+          description: Upload verified and processing job published to message queue.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadAcceptedResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /images:
+    get:
+      tags: [Images]
+      summary: List images with cursor pagination
+      description: Reads image metadata from the **read replica DB pool**.
+      operationId: listImages
+      x-db-route: replica
+      x-session-store: redis
+      x-disk-io: none
+      parameters:
+        - name: owner
+          in: query
+          description: Filter by owner (`me` or a specific user ID).
+          schema:
+            type: string
+        - name: visibility
+          in: query
+          schema:
+            $ref: '#/components/schemas/Visibility'
+        - name: tag
+          in: query
+          schema:
+            type: string
+            maxLength: 64
+        - name: cursor
+          in: query
+          description: Opaque pagination cursor from a previous response.
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        '200':
+          description: Paginated image list from read replica.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImageListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /images/{imageId}:
+    parameters:
+      - $ref: '#/components/parameters/ImageId'
+    get:
+      tags: [Images]
+      summary: Get image metadata and CDN variant URLs
+      description: Queries the **read replica DB pool** for image metadata and processed CDN asset URLs.
+      operationId: getImage
+      x-db-route: replica
+      x-session-store: redis
+      x-disk-io: none
+      responses:
+        '200':
+          description: Image metadata and processed variants.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImageResource'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Images]
+      summary: Update image metadata (title, caption, tags, visibility)
+      description: Writes metadata updates to the **primary DB pool**.
+      operationId: updateImage
+      x-db-route: primary
+      x-session-store: redis
+      x-disk-io: none
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateImageRequest'
+      responses:
+        '200':
+          description: Image metadata updated on primary DB.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImageResource'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Images]
+      summary: Delete an image and enqueue async object-storage cleanup
+      description: |
+        Marks the image as `DELETING` on the **primary DB pool** and publishes an `image.cleanup` job
+        to the message queue so background workers remove all object-storage variants and purge CDN caches.
+      operationId: deleteImage
+      x-db-route: primary
+      x-session-store: redis
+      x-queue-publish: image.cleanup
+      x-disk-io: none
+      responses:
+        '202':
+          description: Deletion accepted and cleanup job published to message queue.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobStatusResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /images/{imageId}/shares:
+    parameters:
+      - $ref: '#/components/parameters/ImageId'
+    post:
+      tags: [Shares]
+      summary: Create a shareable link for an image
+      operationId: createShareLink
+      x-db-route: primary
+      x-session-store: redis
+      x-disk-io: none
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateShareRequest'
+      responses:
+        '201':
+          description: Share link created on primary DB.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ShareLink'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    get:
+      tags: [Shares]
+      summary: List active share links for an image
+      operationId: listShareLinks
+      x-db-route: replica
+      x-session-store: redis
+      x-disk-io: none
+      responses:
+        '200':
+          description: Active share links retrieved from read replica.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ShareLink'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /images/{imageId}/shares/{shareId}:
+    parameters:
+      - $ref: '#/components/parameters/ImageId'
+      - $ref: '#/components/parameters/ShareId'
+    delete:
+      tags: [Shares]
+      summary: Revoke a share link
+      operationId: revokeShareLink
+      x-db-route: primary
+      x-session-store: redis
+      x-disk-io: none
+      responses:
+        '204':
+          description: Share link revoked on primary DB.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /shares/{shareToken}:
+    get:
+      tags: [Shares]
+      summary: Resolve a public or tokenized share link
+      description: Public read endpoint routed to the **read replica DB pool** (with optional Redis hot-cache).
+      operationId: resolveShareToken
+      security: []
+      x-db-route: replica
+      x-session-store: none
+      x-disk-io: none
+      parameters:
+        - name: shareToken
+          in: path
+          required: true
+          schema:
+            type: string
+            minLength: 16
+            maxLength: 128
+      responses:
+        '200':
+          description: Shared image metadata and CDN URLs.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SharedImageView'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '410':
+          description: Share link has expired or reached its maximum view limit.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+
+  /jobs/{jobId}:
+    get:
+      tags: [Jobs]
+      summary: Get status of an async message-queue job
+      description: Queries job execution state (processing or cleanup) from the **read replica DB pool**.
+      operationId: getJobStatus
+      x-db-route: replica
+      x-session-store: redis
+      x-disk-io: none
+      parameters:
+        - $ref: '#/components/parameters/JobId'
+      responses:
+        '200':
+          description: Current job state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobStatusResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /health/live:
+    get:
+      tags: [Health]
+      summary: Stateless liveness probe
+      operationId: getLiveness
+      security: []
+      x-db-route: none
+      x-session-store: none
+      x-disk-io: none
+      responses:
+        '200':
+          description: Process is alive.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+
+  /health/ready:
+    get:
+      tags: [Health]
+      summary: Dependency readiness probe (Primary DB, Read Replica, Redis, Message Queue)
+      operationId: getReadiness
+      security: []
+      x-db-route: both
+      x-session-store: redis
+      x-disk-io: none
+      responses:
+        '200':
+          description: All required external dependencies are reachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessStatus'
+        '503':
+          description: One or more required external dependencies are unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessStatus'
+
+components:
+  securitySchemes:
+    BearerSessionToken:
+      type: http
+      scheme: bearer
+      bearerFormat: OpaqueRedisSessionToken
+      description: Opaque session token validated against Redis on every request.
+    RedisSessionCookie:
+      type: apiKey
+      in: cookie
+      name: snapscale_sid
+      description: HttpOnly session cookie referencing a session key stored in Redis.
+
+  parameters:
+    ImageId:
+      name: imageId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    UploadId:
+      name: uploadId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ShareId:
+      name: shareId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    JobId:
+      name: jobId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Optional client-generated key (backed by Redis TTL) to prevent duplicate job publishing.
+      schema:
+        type: string
+        format: uuid
+
+  schemas:
+    Visibility:
+      type: string
+      enum: [private, unlisted, public]
+
+    ImageStatus:
+      type: string
+      enum: [pending_upload, queued, processing, ready, failed, deleting]
+
+    JobType:
+      type: string
+      enum: [image.process, image.cleanup]
+
+    JobState:
+      type: string
+      enum: [queued, processing, completed, failed]
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      additionalProperties: false
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          format: password
+          minLength: 8
+
+    CreateUserRequest:
+      type: object
+      required: [email, username, password]
+      additionalProperties: false
+      properties:
+        email:
+          type: string
+          format: email
+        username:
+          type: string
+          pattern: '^[a-zA-Z0-9_-]{3,32}$'
+        password:
+          type: string
+          format: password
+          minLength: 8
+          maxLength: 128
+
+    UserProfile:
+      type: object
+      required: [id, username, email, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        username:
+          type: string
+        email:
+          type: string
+          format: email
+        createdAt:
+          type: string
+          format: date-time
+
+    SessionMetadata:
+      type: object
+      required: [sessionId, userId, issuedAt, expiresAt]
+      properties:
+        sessionId:
+          type: string
+          description: Redis session key identifier.
+        userId:
+          type: string
+          format: uuid
+        issuedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+        ttlSeconds:
+          type: integer
+          minimum: 0
+
+    SessionResponse:
+      type: object
+      required: [accessToken, tokenType, session]
+      properties:
+        accessToken:
+          type: string
+          description: Opaque token mapped to Redis session state.
+        tokenType:
+          type: string
+          enum: [Bearer]
+        session:
+          $ref: '#/components/schemas/SessionMetadata'
+
+    PresignUploadRequest:
+      type: object
+      required: [filename, contentType, sizeBytes, sha256Checksum]
+      additionalProperties: false
+      properties:
+        filename:
+          type: string
+          minLength: 1
+          maxLength: 255
+        contentType:
+          type: string
+          enum: [image/jpeg, image/png, image/webp, image/avif, image/gif]
+        sizeBytes:
+          type: integer
+          minimum: 1
+          maximum: 26214400
+          description: Maximum 25 MiB per upload.
+        sha256Checksum:
+          type: string
+          pattern: '^[a-fA-F0-9]{64}$'
+          description: Hex-encoded SHA-256 digest enforced on object-storage upload.
+        title:
+          type: string
+          maxLength: 140
+        caption:
+          type: string
+          maxLength: 1000
+        visibility:
+          $ref: '#/components/schemas/Visibility'
+          default: private
+        tags:
+          type: array
+          maxItems: 15
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+
+    PresignUploadResponse:
+      type: object
+      required: [uploadId, imageId, uploadUrl, method, requiredHeaders, expiresAt]
+      properties:
+        uploadId:
+          type: string
+          format: uuid
+        imageId:
+          type: string
+          format: uuid
+        uploadUrl:
+          type: string
+          format: uri
+          description: Direct-to-object-storage presigned upload URL (bypasses API server disk).
+        method:
+          type: string
+          enum: [PUT]
+        requiredHeaders:
+          type: object
+          additionalProperties:
+            type: string
+          description: Signed headers the client must send directly to object storage (e.g., Content-Type, checksum).
+        expiresAt:
+          type: string
+          format: date-time
+
+    CompleteUploadRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        etag:
+          type: string
+          description: Optional object-storage ETag returned after direct upload.
+
+    UploadAcceptedResponse:
+      type: object
+      required: [imageId, jobId, status, statusUrl]
+      properties:
+        imageId:
+          type: string
+          format: uuid
+        jobId:
+          type: string
+          format: uuid
+        status:
+          $ref: '#/components/schemas/ImageStatus'
+        statusUrl:
+          type: string
+          format: uri-reference
+
+    ImageVariant:
+      type: object
+      required: [name, url, contentType, width, height, sizeBytes]
+      properties:
+        name:
+          type: string
+          enum: [original, thumbnail, medium, large, webp]
+        url:
+          type: string
+          format: uri
+          description: CDN or signed object-storage URL.
+        contentType:
+          type: string
+        width:
+          type: integer
+          minimum: 1
+        height:
+          type: integer
+          minimum: 1
+        sizeBytes:
+          type: integer
+          minimum: 1
+
+    ImageResource:
+      type: object
+      required: [id, ownerId, status, visibility, createdAt, updatedAt, variants]
+      properties:
+        id:
+          type: string
+          format: uuid
+        ownerId:
+          type: string
+          format: uuid
+        title:
+          type: [string, 'null']
+        caption:
+          type: [string, 'null']
+        status:
+          $ref: '#/components/schemas/ImageStatus'
+        visibility:
+          $ref: '#/components/schemas/Visibility'
+        tags:
+          type: array
+          items:
+            type: string
+        variants:
+          type: array
+          items:
+            $ref: '#/components/schemas/ImageVariant'
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    ImageListResponse:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ImageResource'
+        nextCursor:
+          type: [string, 'null']
+
+    UpdateImageRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: [string, 'null']
+          maxLength: 140
+        caption:
+          type: [string, 'null']
+          maxLength: 1000
+        visibility:
+          $ref: '#/components/schemas/Visibility'
+        tags:
+          type: array
+          maxItems: 15
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+
+    CreateShareRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        expiresAt:
+          type: [string, 'null']
+          format: date-time
+        maxViews:
+          type: [integer, 'null']
+          minimum: 1
+
+    ShareLink:
+      type: object
+      required: [id, imageId, shareToken, shareUrl, viewCount, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        imageId:
+          type: string
+          format: uuid
+        shareToken:
+          type: string
+        shareUrl:
+          type: string
+          format: uri
+        viewCount:
+          type: integer
+          minimum: 0
+        maxViews:
+          type: [integer, 'null']
+        expiresAt:
+          type: [string, 'null']
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+
+    SharedImageView:
+      type: object
+      required: [imageId, variants, sharedAt]
+      properties:
+        imageId:
+          type: string
+          format: uuid
+        title:
+          type: [string, 'null']
+        caption:
+          type: [string, 'null']
+        variants:
+          type: array
+          items:
+            $ref: '#/components/schemas/ImageVariant'
+        sharedAt:
+          type: string
+          format: date-time
+
+    JobStatusResponse:
+      type: object
+      required: [jobId, imageId, type, state, queuedAt, updatedAt]
+      properties:
+        jobId:
+          type: string
+          format: uuid
+        imageId:
+          type: string
+          format: uuid
+        type:
+          $ref: '#/components/schemas/JobType'
+        state:
+          $ref: '#/components/schemas/JobState'
+        attempts:
+          type: integer
+          minimum: 0
+        errorCode:
+          type: [string, 'null']
+        queuedAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    DependencyCheck:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [up, degraded, down]
+        latencyMs:
+          type: number
+          minimum: 0
+
+    ReadinessStatus:
+      type: object
+      required: [status, dependencies]
+      properties:
+        status:
+          type: string
+          enum: [ready, not_ready]
+        dependencies:
+          type: object
+          required: [dbPrimary, dbReplica, redis, messageQueue]
+          properties:
+            dbPrimary:
+              $ref: '#/components/schemas/DependencyCheck'
+            dbReplica:
+              $ref: '#/components/schemas/DependencyCheck'
+            redis:
+              $ref: '#/components/schemas/DependencyCheck'
+            messageQueue:
+              $ref: '#/components/schemas/DependencyCheck'
+
+    ProblemDetails:
+      type: object
+      description: RFC 9457 Problem Details for HTTP APIs.
+      required: [type, title, status]
+      properties:
+        type:
+          type: string
+          format: uri-reference
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+          format: uri-reference
+        requestId:
+          type: string
+
+  responses:
+    BadRequest:
+      description: Validation error or malformed request payload.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    Unauthorized:
+      description: Missing, expired, or revoked Redis session credential.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    Forbidden:
+      description: Authenticated user lacks permission for this resource.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    NotFound:
+      description: Requested resource does not exist.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    Conflict:
+      description: Resource state conflict (e.g., duplicate email/username or already-completed upload).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    PayloadTooLarge:
+      description: Declared upload exceeds maximum allowed byte size.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    RateLimited:
+      description: Rate limit exceeded (enforced via Redis counters).
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+            minimum: 1
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
