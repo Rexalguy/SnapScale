@@ -6,14 +6,24 @@ info:
   description: |
     API contract for SnapScale, a stateless image-sharing service built around three core architectural constraints:
     - **Zero Local Disk Storage**: Clients upload binaries directly to object storage via short-lived presigned URLs (or streamed pass-through without disk buffering). Finalization publishes async processing/cleanup jobs to a message queue.
-    - **Externalized Session State (Redis)**: API instances hold no in-memory session state. All authentication sessions, sliding TTLs, revocations, and rate-limit counters live in Redis.
-    - **Read/Write DB Separation**: Mutating endpoints (`POST`, `PATCH`, `DELETE`) route exclusively to the **primary** database pool (`x-db-route: primary`); query endpoints (`GET`) route to the **read replica** pool (`x-db-route: replica`).
+    - **Externalized Session State & Caching (Redis)**: API instances hold no in-memory state. Authentication sessions, sliding TTLs, revocations, rate-limit counters, and read-through metadata caches (`x-cache-strategy: read-through`) live in Redis.
+    - **Read/Write DB Separation**: Mutating endpoints (`POST`, `PATCH`, `DELETE`) and strongly consistent auth reads (`POST /auth/sessions`) route to the **primary** database pool (`x-db-route: primary`); general query endpoints (`GET`) route to the **read replica** pool (`x-db-route: replica`).
+
+    ### API Versioning Policy (`/v1` -> `/v2`)
+    - All paths are served under an explicit major-version base path (`/v1`).
+    - **Non-breaking changes** (new endpoints, optional request fields, additive response properties) are released backwards-compatibly under `/v1`.
+    - **Breaking changes** (removing/renaming fields, changing response envelopes, altering pagination or error contracts, tightening validation) are introduced exclusively under a new `/v2` base path. During migration, `/v1` remains operational for a documented deprecation window signaled via standard `Deprecation` and `Sunset` HTTP response headers.
+  x-versioning:
+    strategy: uri-path
+    currentMajor: v1
+    breakingChangePath: /v2
+    deprecationHeaders: [Deprecation, Sunset]
 
 servers:
-  - url: https://api.snapscale.example.com/v1
-    description: Production stateless API behind load balancer
   - url: http://localhost:8080/v1
-    description: Local development server
+    description: Local development API (via nginx-lb, versioned /v1 base path)
+  - url: https://api.snapscale.example.com/v1
+    description: Production stateless API behind load balancer (versioned /v1 base path)
 
 tags:
   - name: Auth
@@ -40,9 +50,13 @@ paths:
     post:
       tags: [Auth]
       summary: Create a new Redis-backed session (login)
+      description: |
+        Authenticates user credentials against the **primary DB pool** (`x-db-route: primary`) rather than
+        the read replica to prevent login failures caused by replication lag immediately after `POST /users`.
+        On success, writes the new session state to Redis with a sliding TTL.
       operationId: createSession
       security: []
-      x-db-route: replica
+      x-db-route: primary
       x-session-store: redis
       x-disk-io: none
       requestBody:
@@ -63,10 +77,16 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SessionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
     delete:
       tags: [Auth]
       summary: Revoke all active sessions for the authenticated user in Redis
@@ -79,6 +99,10 @@ paths:
           description: All user session keys evicted from Redis.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /auth/sessions/current:
     get:
@@ -97,6 +121,10 @@ paths:
                 $ref: '#/components/schemas/SessionMetadata'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
     delete:
       tags: [Auth]
       summary: Revoke the current session (logout)
@@ -109,6 +137,10 @@ paths:
           description: Current session key deleted from Redis.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /auth/sessions/refresh:
     post:
@@ -127,6 +159,10 @@ paths:
                 $ref: '#/components/schemas/SessionResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /users:
     post:
@@ -154,6 +190,10 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '409':
           $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /users/me:
     get:
@@ -172,6 +212,10 @@ paths:
                 $ref: '#/components/schemas/UserProfile'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /uploads/presign:
     post:
@@ -181,10 +225,17 @@ paths:
         Validates file metadata, writes a `PENDING_UPLOAD` record to the **primary DB**,
         and returns a short-lived presigned URL pointing directly to external object storage.
         No image bytes are received by or written to the API server's local filesystem.
+
+        **Idempotency (`Idempotency-Key`)**: Clients retrying after a network timeout should send the same
+        UUIDv4 `Idempotency-Key`. Backed by `uploads(user_id, idempotency_key)` and Redis `idem:{user_id}:{key}`
+        (24h TTL), identical retries return the existing `uploadId` and presigned upload response without creating
+        duplicate upload rows. Reusing a key with a different payload returns `409 Conflict`.
       operationId: createPresignedUpload
       x-db-route: primary
       x-session-store: redis
       x-disk-io: none
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
@@ -202,10 +253,16 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /uploads/{uploadId}/complete:
     post:
@@ -215,6 +272,12 @@ paths:
         Verifies object presence via remote metadata check (`HEAD` against object storage, zero local disk I/O),
         transitions image state to `QUEUED` on the **primary DB**, and publishes an async processing message
         (`image.process`) to the message queue for EXIF stripping, variant transcoding, and thumbnail generation.
+
+        **Idempotency (`Idempotency-Key`)**: Clients retrying after a timeout must reuse the same UUIDv4
+        `Idempotency-Key`. Stored atomically in Redis (`idem:{user_id}:{key}`, 24h TTL) and guarded by
+        primary DB state transitions, replays return the original `202 Accepted` response (`imageId`, `jobId`)
+        without republishing a duplicate `image.process` message to RabbitMQ. Reusing the same key for a
+        different `uploadId` or payload returns `409 Conflict`.
       operationId: completeUpload
       x-db-route: primary
       x-session-store: redis
@@ -244,14 +307,25 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /images:
     get:
       tags: [Images]
       summary: List images with cursor pagination
-      description: Reads image metadata from the **read replica DB pool**.
+      description: |
+        Reads image metadata via a **Redis read-through cache** (`x-cache-strategy: read-through`,
+        30s TTL) backed by the **read replica DB pool**. Uses keyset/cursor-based pagination
+        (`cursor` + `limit` <= 100 -> `nextCursor`) over `(user_id, created_at DESC, id DESC)`.
       operationId: listImages
       x-db-route: replica
+      x-cache-strategy: read-through
+      x-cache-ttl-seconds: 30
       x-session-store: redis
       x-disk-io: none
       parameters:
@@ -269,27 +343,23 @@ paths:
           schema:
             type: string
             maxLength: 64
-        - name: cursor
-          in: query
-          description: Opaque pagination cursor from a previous response.
-          schema:
-            type: string
-        - name: limit
-          in: query
-          schema:
-            type: integer
-            minimum: 1
-            maximum: 100
-            default: 20
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
       responses:
         '200':
-          description: Paginated image list from read replica.
+          description: Cursor-paginated image list from read replica / Redis read-through cache.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ImageListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /images/{imageId}:
     parameters:
@@ -297,9 +367,13 @@ paths:
     get:
       tags: [Images]
       summary: Get image metadata and CDN variant URLs
-      description: Queries the **read replica DB pool** for image metadata and processed CDN asset URLs.
+      description: |
+        Retrieves image metadata and processed CDN asset URLs through a **Redis read-through cache**
+        (`x-cache-strategy: read-through`, 300s TTL) backed by the **read replica DB pool**.
       operationId: getImage
       x-db-route: replica
+      x-cache-strategy: read-through
+      x-cache-ttl-seconds: 300
       x-session-store: redis
       x-disk-io: none
       responses:
@@ -315,10 +389,16 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
     patch:
       tags: [Images]
       summary: Update image metadata (title, caption, tags, visibility)
-      description: Writes metadata updates to the **primary DB pool**.
+      description: |
+        Writes metadata updates to the **primary DB pool** and invalidates affected Redis read-through
+        cache entries (`cache:image:{image_id}`, `cache:images:list:{user_id}`, and active `cache:share:{token}` keys).
       operationId: updateImage
       x-db-route: primary
       x-session-store: redis
@@ -344,12 +424,18 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
     delete:
       tags: [Images]
       summary: Delete an image and enqueue async object-storage cleanup
       description: |
-        Marks the image as `DELETING` on the **primary DB pool** and publishes an `image.cleanup` job
-        to the message queue so background workers remove all object-storage variants and purge CDN caches.
+        Marks the image as `DELETING` on the **primary DB pool**, invalidates Redis read-through cache keys
+        (`cache:image:{image_id}`, `cache:images:list:{user_id}`, and associated `cache:share:{token}` keys),
+        and publishes an `image.cleanup` job to the message queue so background workers remove all
+        object-storage variants and purge CDN caches.
       operationId: deleteImage
       x-db-route: primary
       x-session-store: redis
@@ -368,6 +454,10 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /images/{imageId}/shares:
     parameters:
@@ -375,10 +465,19 @@ paths:
     post:
       tags: [Shares]
       summary: Create a shareable link for an image
+      description: |
+        Creates a new tokenized share link on the **primary DB pool**.
+
+        **Idempotency (`Idempotency-Key`)**: Clients retrying after a network timeout should send the same
+        UUIDv4 `Idempotency-Key`. Backed by Redis `idem:{user_id}:{key}` (24h TTL), identical retries return
+        the original `201 Created` `ShareLink` without minting duplicate tokens. Reusing the key with a
+        different `imageId` or share parameters returns `409 Conflict`.
       operationId: createShareLink
       x-db-route: primary
       x-session-store: redis
       x-disk-io: none
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
@@ -400,32 +499,44 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
     get:
       tags: [Shares]
-      summary: List active share links for an image
+      summary: List active share links for an image with cursor pagination
+      description: |
+        Lists active share links from the **read replica DB pool** using cursor-based pagination
+        (`cursor` + `limit` <= 100 -> `nextCursor`) over `(image_id, created_at DESC)`.
       operationId: listShareLinks
       x-db-route: replica
       x-session-store: redis
       x-disk-io: none
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
       responses:
         '200':
-          description: Active share links retrieved from read replica.
+          description: Cursor-paginated active share links retrieved from read replica.
           content:
             application/json:
               schema:
-                type: object
-                required: [items]
-                properties:
-                  items:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/ShareLink'
+                $ref: '#/components/schemas/ShareLinkListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /images/{imageId}/shares/{shareId}:
     parameters:
@@ -434,6 +545,9 @@ paths:
     delete:
       tags: [Shares]
       summary: Revoke a share link
+      description: |
+        Revokes the share link on the **primary DB pool** (`revoked_at = NOW()`) and immediately
+        invalidates `cache:share:{token}` in Redis.
       operationId: revokeShareLink
       x-db-route: primary
       x-session-store: redis
@@ -447,15 +561,23 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /shares/{shareToken}:
     get:
       tags: [Shares]
       summary: Resolve a public or tokenized share link
-      description: Public read endpoint routed to the **read replica DB pool** (with optional Redis hot-cache).
+      description: |
+        Public read endpoint served via a **Redis read-through cache** (`x-cache-strategy: read-through`,
+        120s TTL) backed by the **read replica DB pool**.
       operationId: resolveShareToken
       security: []
       x-db-route: replica
+      x-cache-strategy: read-through
+      x-cache-ttl-seconds: 120
       x-session-store: none
       x-disk-io: none
       parameters:
@@ -481,6 +603,10 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /jobs/{jobId}:
     get:
@@ -504,6 +630,10 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /health/live:
     get:
@@ -596,10 +726,32 @@ components:
       name: Idempotency-Key
       in: header
       required: false
-      description: Optional client-generated key (backed by Redis TTL) to prevent duplicate job publishing.
+      description: |
+        Client-generated UUIDv4 key for safe write retries. Scoped per authenticated user via Redis
+        (`idem:{user_id}:{key}`, 24h TTL) and primary DB uniqueness constraints. Replaying a request with
+        the same key and identical payload returns the original response without duplicating side effects
+        (DB writes or RabbitMQ messages). Reusing a key with a mismatched payload returns `409 Conflict`.
       schema:
         type: string
         format: uuid
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: Opaque keyset pagination cursor returned as `nextCursor` in a previous list response.
+      schema:
+        type: string
+        maxLength: 256
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Maximum number of items to return per page (capped at 100).
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
 
   schemas:
     Visibility:
@@ -910,6 +1062,18 @@ components:
           type: string
           format: date-time
 
+    ShareLinkListResponse:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ShareLink'
+        nextCursor:
+          type: [string, 'null']
+          description: Opaque cursor to fetch the next page, or `null` when no more items exist.
+
     SharedImageView:
       type: object
       required: [imageId, variants, sharedAt]
@@ -988,23 +1152,56 @@ components:
 
     ProblemDetails:
       type: object
-      description: RFC 9457 Problem Details for HTTP APIs.
-      required: [type, title, status]
+      description: Standardized RFC 9457 Problem Details envelope returned by all 4xx/5xx error responses.
+      required: [type, title, status, detail, requestId]
       properties:
         type:
           type: string
           format: uri-reference
+          description: Stable URI identifying the problem category (e.g. `https://api.snapscale.example.com/errors/not-found`).
         title:
           type: string
+          description: Short, human-readable summary of the error type.
         status:
           type: integer
+          description: HTTP status code generated by the origin server.
         detail:
           type: string
+          description: Human-readable explanation specific to this occurrence of the problem.
+        requestId:
+          type: string
+          format: uuid
+          description: Correlation ID propagated across stateless API logs and downstream calls.
         instance:
           type: string
           format: uri-reference
-        requestId:
-          type: string
+          description: Optional URI reference identifying the specific request occurrence.
+
+    RateLimitHeaders:
+      type: object
+      description: Standard rate-limit headers returned on 429 Too Many Requests responses (tracked in Redis).
+      required: [Retry-After, X-RateLimit-Remaining]
+      properties:
+        Retry-After:
+          type: integer
+          minimum: 1
+          description: Number of seconds the client must wait before retrying.
+        X-RateLimit-Remaining:
+          type: integer
+          minimum: 0
+          description: Remaining requests permitted in the current Redis rate-limit window (0 when throttled).
+
+  headers:
+    Retry-After:
+      description: Number of seconds the client must wait before retrying.
+      required: true
+      schema:
+        $ref: '#/components/schemas/RateLimitHeaders/properties/Retry-After'
+    X-RateLimit-Remaining:
+      description: Remaining requests permitted in the current Redis rate-limit window.
+      required: true
+      schema:
+        $ref: '#/components/schemas/RateLimitHeaders/properties/X-RateLimit-Remaining'
 
   responses:
     BadRequest:
@@ -1044,12 +1241,25 @@ components:
           schema:
             $ref: '#/components/schemas/ProblemDetails'
     RateLimited:
-      description: Rate limit exceeded (enforced via Redis counters).
+      description: Too Many Requests — rate limit exceeded (enforced via Redis counters; headers follow RateLimitHeaders).
+      x-headers-schema: '#/components/schemas/RateLimitHeaders'
       headers:
         Retry-After:
+          $ref: '#/components/headers/Retry-After'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/X-RateLimit-Remaining'
+      content:
+        application/problem+json:
           schema:
-            type: integer
-            minimum: 1
+            $ref: '#/components/schemas/ProblemDetails'
+    InternalServerError:
+      description: Unexpected internal server failure (check `requestId` in stateless API logs).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    ServiceUnavailable:
+      description: Temporary dependency outage (e.g., primary DB, read replica, Redis, RabbitMQ, or MinIO unreachable).
       content:
         application/problem+json:
           schema:
