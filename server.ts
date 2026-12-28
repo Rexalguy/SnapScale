@@ -4,6 +4,7 @@ import { mkdirSync } from "node:fs";
 import multer from "multer";
 import path from "path";
 import { fileURLToPath } from "node:url";
+import { Redis } from "ioredis";
 import { Pool } from "pg";
 
 const app = express();
@@ -22,6 +23,11 @@ const writeDb = new Pool({
 // READ pool -> Streaming replica
 const readDb = new Pool({
   connectionString: process.env.REPLICA_DATABASE_URL,
+});
+
+const redis = new Redis(process.env.REDIS_URL ?? "redis://localhost:6380");
+redis.on("error", (error) => {
+  console.error("Redis client error:", error);
 });
 
 // Parse incoming JSON request bodies (Chapter 1, p. 3: JSON API format)
@@ -86,25 +92,42 @@ app.post("/photos", upload.single("photo"), async (req, res) => {
        RETURNING id, user_id, title, image_url, created_at`,
       [userId, title, imageUrl],
     );
+    await redis.del("photos:all");
     res.status(201).json({ uploadedTo: SERVER_NAME, ...result.rows[0] });
   } catch (error) {
     console.error("Failed to create photo:", error);
-    res.status(500).json({ error: "Database error" });
+    res.status(500).json({ error: "Failed to create photo" });
   }
 });
 
 // GET /photos — lists all uploaded photos
 app.get("/photos", async (_req, res) => {
   try {
+    const cacheKey = "photos:all";
+    const cached = await redis.get(cacheKey);
+    if (cached) {
+      res.json({
+        answeredBy: SERVER_NAME,
+        source: "redis-cache (HIT)",
+        photos: JSON.parse(cached),
+      });
+      return;
+    }
+
     const result = await readDb.query(
       `SELECT id, user_id, title, image_url, created_at
        FROM photos
        ORDER BY id DESC`,
     );
-    res.json({ answeredBy: SERVER_NAME, photos: result.rows });
+    await redis.set(cacheKey, JSON.stringify(result.rows), "EX", 30);
+    res.json({
+      answeredBy: SERVER_NAME,
+      source: "postgres-replica (MISS)",
+      photos: result.rows,
+    });
   } catch (error) {
     console.error("Failed to fetch photos:", error);
-    res.status(500).json({ error: "Database error" });
+    res.status(500).json({ error: "Failed to fetch photos" });
   }
 });
 
