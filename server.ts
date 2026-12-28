@@ -1,28 +1,32 @@
+import "dotenv/config";
 import express from "express";
+import { mkdirSync } from "node:fs";
 import multer from "multer";
 import path from "path";
 import { fileURLToPath } from "node:url";
 import { Pool } from "pg";
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT || 3000);
+const SERVER_NAME = process.env.SERVER_NAME || `Server-${PORT}`;
 const serverDirectory = path.dirname(fileURLToPath(import.meta.url));
+const UPLOAD_DIR = path.resolve(serverDirectory, process.env.UPLOAD_DIR || "uploads");
+
+mkdirSync(UPLOAD_DIR, { recursive: true });
 
 // Connection pool to our separate Data Tier (PostgreSQL)
 const db = new Pool({
-  connectionString:
-    process.env.DATABASE_URL ??
-    "postgresql://snapscale:devpass@localhost:5433/snapscale",
+  connectionString: process.env.DATABASE_URL,
 });
 
 // Parse incoming JSON request bodies (Chapter 1, p. 3: JSON API format)
 app.use(express.json());
 
 // Serve uploaded images directly from THIS server's local hard drive
-app.use("/images", express.static(path.join(serverDirectory, "uploads")));
+app.use("/images", express.static(UPLOAD_DIR));
 
-// Configure multer to save uploaded files into ./uploads
-const upload = multer({ dest: path.join(serverDirectory, "uploads") });
+// Save uploaded files to this server instance's local directory
+const upload = multer({ dest: UPLOAD_DIR });
 
 // GET /users/:id — matches the Chapter 1 JSON example (p. 3)
 app.get("/users/:id", async (req, res) => {
@@ -57,7 +61,7 @@ app.post("/photos", upload.single("photo"), async (req, res) => {
 
   const userId = Number(req.body.userId || 1);
   const title = req.body.title || "Untitled";
-  const imageUrl = `http://localhost:${PORT}/images/${req.file.filename}`;
+  const imageUrl = `http://localhost:8080/images/${req.file.filename}`;
 
   if (!Number.isInteger(userId)) {
     res.status(400).json({ error: "Invalid user ID" });
@@ -77,7 +81,7 @@ app.post("/photos", upload.single("photo"), async (req, res) => {
        RETURNING id, user_id, title, image_url, created_at`,
       [userId, title, imageUrl],
     );
-    res.status(201).json(result.rows[0]);
+    res.status(201).json({ uploadedTo: SERVER_NAME, ...result.rows[0] });
   } catch (error) {
     console.error("Failed to create photo:", error);
     res.status(500).json({ error: "Database error" });
@@ -92,7 +96,7 @@ app.get("/photos", async (_req, res) => {
        FROM photos
        ORDER BY id DESC`,
     );
-    res.json(result.rows);
+    res.json({ answeredBy: SERVER_NAME, photos: result.rows });
   } catch (error) {
     console.error("Failed to fetch photos:", error);
     res.status(500).json({ error: "Database error" });
@@ -100,5 +104,5 @@ app.get("/photos", async (_req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`SnapScale v2 (Separated DB) running at http://localhost:${PORT}`);
+  console.log(`${SERVER_NAME} running at http://localhost:${PORT}`);
 });
