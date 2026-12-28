@@ -14,9 +14,14 @@ const UPLOAD_DIR = path.resolve(serverDirectory, process.env.UPLOAD_DIR || "uplo
 
 mkdirSync(UPLOAD_DIR, { recursive: true });
 
-// Connection pool to our separate Data Tier (PostgreSQL)
-const db = new Pool({
+// WRITE pool -> Primary DB
+const writeDb = new Pool({
   connectionString: process.env.DATABASE_URL,
+});
+
+// READ pool -> Streaming replica
+const readDb = new Pool({
+  connectionString: process.env.REPLICA_DATABASE_URL,
 });
 
 // Parse incoming JSON request bodies (Chapter 1, p. 3: JSON API format)
@@ -37,7 +42,7 @@ app.get("/users/:id", async (req, res) => {
   }
 
   try {
-    const result = await db.query(
+    const result = await readDb.query(
       "SELECT id, name FROM users WHERE id = $1",
       [userId],
     );
@@ -69,13 +74,13 @@ app.post("/photos", upload.single("photo"), async (req, res) => {
   }
 
   try {
-    const userResult = await db.query("SELECT id FROM users WHERE id = $1", [userId]);
+    const userResult = await writeDb.query("SELECT id FROM users WHERE id = $1", [userId]);
     if (userResult.rows.length === 0) {
       res.status(404).json({ error: "User not found" });
       return;
     }
 
-    const result = await db.query(
+    const result = await writeDb.query(
       `INSERT INTO photos (user_id, title, image_url)
        VALUES ($1, $2, $3)
        RETURNING id, user_id, title, image_url, created_at`,
@@ -91,7 +96,7 @@ app.post("/photos", upload.single("photo"), async (req, res) => {
 // GET /photos — lists all uploaded photos
 app.get("/photos", async (_req, res) => {
   try {
-    const result = await db.query(
+    const result = await readDb.query(
       `SELECT id, user_id, title, image_url, created_at
        FROM photos
        ORDER BY id DESC`,
