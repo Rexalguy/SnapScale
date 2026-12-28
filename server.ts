@@ -1,69 +1,104 @@
 import express from "express";
 import multer from "multer";
 import path from "path";
+import { fileURLToPath } from "node:url";
+import { Pool } from "pg";
 
 const app = express();
 const PORT = 3000;
+const serverDirectory = path.dirname(fileURLToPath(import.meta.url));
+
+// Connection pool to our separate Data Tier (PostgreSQL)
+const db = new Pool({
+  connectionString:
+    process.env.DATABASE_URL ??
+    "postgresql://snapscale:devpass@localhost:5433/snapscale",
+});
 
 // Parse incoming JSON request bodies (Chapter 1, p. 3: JSON API format)
 app.use(express.json());
 
 // Serve uploaded images directly from THIS server's local hard drive
-app.use("/images", express.static(path.join(__dirname, "uploads")));
+app.use("/images", express.static(path.join(serverDirectory, "uploads")));
 
 // Configure multer to save uploaded files into ./uploads
-const upload = multer({ dest: path.join(__dirname, "uploads") });
-
-// In-memory "database" living right inside this single Node.js process
-interface User {
-  id: number;
-  name: string;
-}
-
-interface Photo {
-  id: number;
-  userId: number;
-  title: string;
-  imageUrl: string;
-}
-
-const users: User[] = [{ id: 1, name: "Manuel" }];
-const photos: Photo[] = [];
+const upload = multer({ dest: path.join(serverDirectory, "uploads") });
 
 // GET /users/:id — matches the Chapter 1 JSON example (p. 3)
-app.get("/users/:id", (req, res) => {
+app.get("/users/:id", async (req, res) => {
   const userId = Number(req.params.id);
-  const user = users.find((u) => u.id === userId);
-  if (!user) {
-    res.status(404).json({ error: "User not found" });
+  if (!Number.isInteger(userId)) {
+    res.status(400).json({ error: "Invalid user ID" });
     return;
   }
-  res.json(user);
+
+  try {
+    const result = await db.query(
+      "SELECT id, name FROM users WHERE id = $1",
+      [userId],
+    );
+    if (result.rows.length === 0) {
+      res.status(404).json({ error: "User not found" });
+      return;
+    }
+    res.json(result.rows[0]);
+  } catch (error) {
+    console.error("Failed to fetch user:", error);
+    res.status(500).json({ error: "Database error" });
+  }
 });
 
-// POST /photos — uploads a file to local disk and saves metadata in memory
-app.post("/photos", upload.single("photo"), (req, res) => {
+// POST /photos — uploads a file and stores photo metadata in PostgreSQL
+app.post("/photos", upload.single("photo"), async (req, res) => {
   if (!req.file) {
     res.status(400).json({ error: "Please attach a file with field name 'photo'" });
     return;
   }
 
-  const newPhoto: Photo = {
-    id: photos.length + 1,
-    userId: Number(req.body.userId || 1),
-    title: req.body.title || "Untitled",
-    imageUrl: `http://localhost:${PORT}/images/${req.file.filename}`,
-  };
+  const userId = Number(req.body.userId || 1);
+  const title = req.body.title || "Untitled";
+  const imageUrl = `http://localhost:${PORT}/images/${req.file.filename}`;
 
-  photos.push(newPhoto);
-  res.status(201).json(newPhoto);
+  if (!Number.isInteger(userId)) {
+    res.status(400).json({ error: "Invalid user ID" });
+    return;
+  }
+
+  try {
+    const userResult = await db.query("SELECT id FROM users WHERE id = $1", [userId]);
+    if (userResult.rows.length === 0) {
+      res.status(404).json({ error: "User not found" });
+      return;
+    }
+
+    const result = await db.query(
+      `INSERT INTO photos (user_id, title, image_url)
+       VALUES ($1, $2, $3)
+       RETURNING id, user_id, title, image_url, created_at`,
+      [userId, title, imageUrl],
+    );
+    res.status(201).json(result.rows[0]);
+  } catch (error) {
+    console.error("Failed to create photo:", error);
+    res.status(500).json({ error: "Database error" });
+  }
 });
 
 // GET /photos — lists all uploaded photos
-app.get("/photos", (_req, res) => {
-  res.json(photos);
+app.get("/photos", async (_req, res) => {
+  try {
+    const result = await db.query(
+      `SELECT id, user_id, title, image_url, created_at
+       FROM photos
+       ORDER BY id DESC`,
+    );
+    res.json(result.rows);
+  } catch (error) {
+    console.error("Failed to fetch photos:", error);
+    res.status(500).json({ error: "Database error" });
+  }
 });
 
 app.listen(PORT, () => {
-  console.log(`SnapScale v1 (Single Server) running at http://localhost:${PORT}`);
+  console.log(`SnapScale v2 (Separated DB) running at http://localhost:${PORT}`);
 });
