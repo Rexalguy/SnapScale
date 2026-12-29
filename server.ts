@@ -2,6 +2,8 @@ import "dotenv/config";
 import amqp, { type Channel } from "amqplib";
 import express from "express";
 import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import multer from "multer";
 import { Redis } from "ioredis";
 import { Pool } from "pg";
@@ -10,6 +12,7 @@ import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
 const SERVER_NAME = process.env.SERVER_NAME || `Server-${PORT}`;
+const serverDirectory = path.dirname(fileURLToPath(import.meta.url));
 
 // WRITE pool -> Primary DB
 const writeDb = new Pool({
@@ -71,6 +74,8 @@ async function connectQueue(): Promise<void> {
 
 // Parse incoming JSON request bodies (Chapter 1, p. 3: JSON API format)
 app.use(express.json());
+
+app.use(express.static(path.join(serverDirectory, "Public")));
 
 // Keep uploaded bytes in memory until they are sent to shared object storage
 const upload = multer({ storage: multer.memoryStorage() });
