@@ -21,6 +21,20 @@ const readDb = new Pool({
   connectionString: process.env.REPLICA_DATABASE_URL,
 });
 
+const shard0Url = process.env.SHARD_0_DATABASE_URL;
+const shard1Url = process.env.SHARD_1_DATABASE_URL;
+if (!shard0Url || !shard1Url) {
+  throw new Error("SHARD_0_DATABASE_URL and SHARD_1_DATABASE_URL must be configured");
+}
+
+const shard0 = new Pool({ connectionString: shard0Url });
+const shard1 = new Pool({ connectionString: shard1Url });
+
+function getShard(userId: number) {
+  const shardIndex = userId % 2;
+  return { shardIndex, pool: shardIndex === 0 ? shard0 : shard1 };
+}
+
 const redis = new Redis(process.env.REDIS_URL ?? "redis://localhost:6380");
 redis.on("error", (error) => {
   console.error("Redis client error:", error);
@@ -60,6 +74,39 @@ app.use(express.json());
 
 // Keep uploaded bytes in memory until they are sent to shared object storage
 const upload = multer({ storage: multer.memoryStorage() });
+
+// GET /sharded/users/:id — routes directly to the user's shard
+app.get("/sharded/users/:id", async (req, res) => {
+  const userId = Number(req.params.id);
+  if (!Number.isInteger(userId) || userId < 0) {
+    res.status(400).json({ error: "Invalid user ID" });
+    return;
+  }
+
+  const { shardIndex, pool } = getShard(userId);
+  try {
+    const result = await pool.query(
+      "SELECT id, name FROM users WHERE id = $1",
+      [userId],
+    );
+    if (result.rows.length === 0) {
+      res.status(404).json({
+        shard: `Shard-${shardIndex}`,
+        error: "User not found on this shard",
+      });
+      return;
+    }
+
+    res.json({
+      answeredBy: SERVER_NAME,
+      shard: `Shard-${shardIndex}`,
+      user: result.rows[0],
+    });
+  } catch (error) {
+    console.error(`Failed to fetch user from Shard-${shardIndex}:`, error);
+    res.status(500).json({ error: "Database error" });
+  }
+});
 
 // GET /users/:id — matches the Chapter 1 JSON example (p. 3)
 app.get("/users/:id", async (req, res) => {
